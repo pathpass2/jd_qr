@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<meta http-equiv="cache-control" content="no-cache">
+<title>京东登录二维码</title>
+<style>
+body{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;background:#f6f7f9;color:#222;margin:0;padding:20px;text-align:center}
+.card{background:#fff;border-radius:14px;box-shadow:0 2px 12px rgba(0,0,0,.06);max-width:360px;margin:0 auto;padding:20px}
+h1{font-size:17px;margin:0 0 12px}
+#box{min-height:220px;display:flex;align-items:center;justify-content:center}
+img{width:220px;height:220px;object-fit:contain;border:1px solid #eee;border-radius:8px;background:#fff}
+img.hide{display:none}
+.wait{font-size:14px;color:#555;line-height:1.7;padding:20px 0}
+.state{margin-top:10px;font-size:13px;min-height:18px}
+.state.ok{color:#188a42}
+.state.warn{color:#e1251b}
+.state.waiting{color:#b26a00}
+button{margin-top:12px;padding:10px 22px;border:0;border-radius:8px;background:#e1251b;color:#fff;font-size:15px;cursor:pointer}
+button:disabled{opacity:.55}
+.meta{margin-top:10px;font-size:12px;color:#888;line-height:1.8}
+</style>
+</head>
+<body>
+<div class="card">
+<h1>京东网页登录二维码</h1>
+<div id="box"><img id="qr" alt="京东登录二维码" class="hide"><div id="wait" class="wait">加载中…</div></div>
+<div id="state" class="state"></div>
+<button id="btn" type="button">刷新二维码</button>
+<div class="meta" id="meta">同一个号扫码成功后，页面会自动换成新码，直接给下一个号扫；点「刷新二维码」会让服务器立刻生成一张新码</div>
+</div>
+<script>
+(function(){
+var SELF='qr-manifest.json';
+var JSD='https://cdn.jsdelivr.net/gh/pathpass2/jd_qr@main/qr-manifest.json';
+var RAW='https://raw.githubusercontent.com/pathpass2/jd_qr/main/qr-manifest.json';
+var API='https://api.github.com/repos/pathpass2/jd_qr/contents/qr-manifest.json';
+var NT='https://ntfy.sh/jdqr_b76e5fd92b7f92bc1dd6';
+var best=null, pollTimer=null, shownUrl='', shownTs=0, apiEtag='', apiLast=null;
+var busy=false, lastErr='', forcing=0;
+
+function b64utf8(s){
+  var bin=atob((s||'').replace(/\s/g,'')), n=bin.length, a=new Uint8Array(n);
+  for(var i=0;i<n;i++) a[i]=bin.charCodeAt(i);
+  return new TextDecoder('utf-8').decode(a);
+}
+function fetchT(u,opt,ms){
+  opt=opt||{};
+  return new Promise(function(res,rej){
+    var done=false, ctl=(window.AbortController?new AbortController():null);
+    var t=setTimeout(function(){ if(done)return; done=true; try{ctl&&ctl.abort();}catch(e){} rej(new Error('timeout')); },ms);
+    if(ctl) opt.signal=ctl.signal;
+    fetch(u,opt).then(function(r){ if(done)return; done=true; clearTimeout(t); res(r); },function(e){ if(done)return; done=true; clearTimeout(t); rej(e); });
+  });
+}
+function getJson(u,ms){
+  return fetchT(u,{cache:'no-store'},ms).then(function(r){ if(!r.ok) throw new Error(r.status); return r.json(); });
+}
+function pagesManifest(t){
+  // 同域 GitHub Pages：页面能打开就一定能读到，优先使用
+  return getJson(SELF+'?t='+t,3500);
+}
+function apiManifest(t){
+  var h={};
+  if(apiEtag) h['If-None-Match']=apiEtag;
+  return fetchT(API+'?t='+t,{cache:'no-store',headers:h},3500).then(function(r){
+    if(r.status===304){ if(apiLast) return apiLast; throw new Error('304'); }
+    if(!r.ok) throw new Error(r.status);
+    var e=r.headers.get('ETag'); if(e) apiEtag=e;
+    return r.json().then(function(j){ apiLast=JSON.parse(b64utf8(j.content)); return apiLast; });
+  });
+}
+function norm(d){
+  if(!d || !d.ts) return null;
+  d.ts=Number(d.ts)||0;
+  if(!d.ts) return null;
+  return d;
+}
+function apply(d){
+  d=norm(d);
+  if(!d) return false;
+  if(best && d.ts < best.ts) return false;
+  if(best && d.ts===best.ts && best.img && !d.img) return false;
+  best=d;
+  render();
+  return true;
+}
+// 每个来源各自独立生效：谁先回来先用谁，卡住的来源超时直接丢弃，绝不阻塞页面
+function poll(){
+  if(busy) return Promise.resolve();
+  busy=true;
+  var t=Date.now();
+  var jobs=[
+    pagesManifest(t),
+    getJson(JSD+'?t='+t,3500),
+    apiManifest(t),
+    getJson(RAW+'?t='+t,3500)
+  ];
+  var got=0;
+  return new Promise(function(res){
+    var left=jobs.length;
+    function one(ok,val){
+      if(ok){ var r=norm(val); if(r && apply(r)){ got++; } }
+      left--;
+      if(left===0){ busy=false; if(!got && !best){ lastErr='读取失败'; paint(); } res(); }
+    }
+    jobs.forEach(function(p){ p.then(function(v){ one(true,v); },function(){ one(false,null); }); });
+  });
+}
+function paint(){
+  var st=document.getElementById('state');
+  if(best) return;
+  st.className='state warn';
+  st.textContent = lastErr ? '读取失败，请点「刷新二维码」重试' : '正在读取最新二维码…';
+}
+
+var imgGen=0;
+function setImage(d){
+  var img=document.getElementById('qr');
+  var gen=++imgGen;
+  var file='';
+  try{ file=(d.url||'').split('/').pop().split('?')[0]; }catch(e){}
+  var cands=[];
+  if(d.ntfy_img) cands.push(d.ntfy_img);
+  if(d.img && d.img.indexOf('data:image/')===0) cands.push(d.img);          // 清单内嵌 data URI，不依赖任何网络
+  if(file) cands.push('_qr/'+file+'?v='+d.ts);                              // 同域 GitHub Pages（手机可达）
+  if(d.url && d.url.indexOf('https://pathpass2.github.io/')!==0) cands.push(d.url+(d.url.indexOf('?')<0?'?':'&')+'v='+d.ts);
+  if(file) cands.push('https://cdn.jsdelivr.net/gh/pathpass2/jd_qr@main/_qr/'+file);
+  if(!cands.length) return;
+  var i=0, timer=null;
+  function next(){
+    if(gen!==imgGen) return;
+    clearTimeout(timer);
+    if(i>=cands.length){ i=0; timer=setTimeout(next, 2500); return; }
+    var src=cands[i++];
+    img.onload=function(){ if(gen!==imgGen) return; clearTimeout(timer); img.onload=null; img.onerror=null; };
+    img.onerror=function(){ if(gen!==imgGen) return; next(); };
+    img.src=src;
+    timer=setTimeout(function(){ if(gen!==imgGen) return; img.onload=null; img.onerror=null; next(); }, 5000);
+  }
+  next();
+}
+function render(){
+  if(!best) { paint(); return; }
+  var img=document.getElementById('qr'), wait=document.getElementById('wait');
+  var st=document.getElementById('state'), meta=document.getElementById('meta');
+  var age=Math.floor((Date.now()-best.ts*1000)/1000); if(age<0) age=0;
+  var rs=!!best.rotating || !(best.url || best.img);
+  if(rs || age>175){
+    img.className='hide';
+    wait.style.display='';
+    wait.textContent = rs ? '上一个二维码已扫码成功，正在生成新二维码…' : '本二维码已过期，正在等待新二维码…';
+    st.className='state waiting';
+    st.textContent=(forcing && Date.now()<forcing) ? '已请求服务器生成新二维码，请稍候…' : '请稍等几秒，新码生成后会自动显示';
+    meta.textContent='已过 '+age+' 秒 · 无需重复点击，页面会自动同步最新码';
+  }else{
+    wait.style.display='none';
+    img.className='';
+    if(shownUrl!==best.url || shownTs!==best.ts){
+      shownUrl=best.url; shownTs=best.ts;
+      setImage(best);
+    }
+    st.className='state ok';
+    st.textContent='二维码有效 · 生成于 '+best.time;
+    meta.textContent='已过 '+age+' 秒（约 '+Math.max(0,180-age)+' 秒后过期）· 扫码成功后这里会自动换新码，可继续给下一个号扫';
+  }
+}
+function schedule(){
+  clearTimeout(pollTimer);
+  var delay=5000;
+  if(!best) delay=2500;
+  else if(best.rotating || !best.url) delay=2000;
+  else{
+    var age=(Date.now()-best.ts*1000)/1000;
+    if(age>150) delay=2000;
+    else delay=5000;
+  }
+  pollTimer=setTimeout(function(){
+    poll().then(schedule);
+  }, delay);
+}
+var PAGES_QR='https://pathpass2.github.io/jd_qr/_qr/qr_';
+function ntfyStart(){
+  if(!window.EventSource) return;
+  try{
+    var es=new EventSource(NT+'/sse?since='+Math.floor(Date.now()/1000));
+    es.onmessage=function(ev){
+      var d; try{ d=JSON.parse(ev.data||'{}'); }catch(e){ return; }
+      if(d.event!=='message') return;
+      var m; try{ m=JSON.parse(d.message||''); }catch(e){ return; }
+      if(!m || !m.ts) return;
+      var ts=Number(m.ts)||0;
+      if(!ts || ts>Math.floor(Date.now()/1000)+120) return;
+      var rot=!!m.rotating;
+      var u=m.url||'';
+      if(!rot && u.indexOf(PAGES_QR)!==0) return;
+      var man={ts:ts, rotating:rot, time:m.time||'', url:u, img:''};
+      var att=(d.attachment && d.attachment.url)||'';
+      if(att && !rot) man.ntfy_img=att;
+      apply(man);
+    };
+  }catch(e){}
+}
+document.getElementById('btn').onclick=function(){
+  var btn=this; btn.disabled=true;
+  var st=document.getElementById('state');
+  var baseTs=best?best.ts:0;
+  clearTimeout(pollTimer);
+  st.className='state waiting'; st.textContent='已请求服务器生成新二维码，请稍候…';
+  forcing=Date.now()+100000;
+  try{ fetch(NT,{method:'POST',mode:'no-cors',cache:'no-store',body:'refresh'}); }catch(e){}
+  var deadline=forcing;
+  function waitNew(){
+    poll().then(function(){
+      if(best && best.ts>baseTs){ btn.disabled=false; forcing=0; schedule(); return; }
+      if(Date.now()>deadline){ btn.disabled=false; forcing=0; st.className='state warn'; st.textContent='新二维码生成超时，请再点一次「刷新二维码」'; schedule(); return; }
+      pollTimer=setTimeout(waitNew, 1200);
+    });
+  }
+  pollTimer=setTimeout(waitNew, 900);
+};
+setInterval(function(){ if(best) render(); }, 1000);
+ntfyStart();
+poll().then(schedule);
+})();
+</script>
+</body>
+</html>
